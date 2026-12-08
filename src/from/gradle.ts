@@ -29,6 +29,14 @@ import { isMac } from "../utils";
  * ./eclipse_adoptium-18-amd64-linux/jdk-18.0.2.1+1/bin/java
  * 
  * See https://docs.gradle.org/8.1/userguide/toolchains.html
+ *
+ * Since Gradle 8.9, the install folder itself is the Java Home
+ * (macOS: <folder>/Contents/Home), e.g. on Linux
+ * $ cd ~/.gradle/jdks
+ * $ find ./ -type f -name java
+ * ./amazon_com_inc_-21-amd64-linux.2/bin/java
+ *
+ * See https://docs.gradle.org/8.9/userguide/upgrading_version_8.html#change_to_toolchain_provisioning
  */
 const GRADLE_USER_HOME = process.env.GRADLE_USER_HOME ?? path.join(os.homedir(), ".gradle");
 const JDK_BASE_DIR = path.join(GRADLE_USER_HOME, "jdks");
@@ -39,6 +47,8 @@ export async function candidates(): Promise<string[]> {
         for (const distro of await fs.promises.readdir(JDK_BASE_DIR, { withFileTypes: true })) {
             if (distro.isDirectory()) {
                 const distroDir = path.join(JDK_BASE_DIR, distro.name);
+                // Gradle 8.9+: the install folder is the Java Home itself
+                ret.push(isMac ? path.join(distroDir, "Contents", "Home") : distroDir);
                 const files = await fs.promises.readdir(distroDir, { withFileTypes: true });
                 const homedirs = files.filter(file => file.isDirectory()).map(file => {
                     if (isMac) {
