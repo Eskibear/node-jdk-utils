@@ -80,4 +80,26 @@ describe("test this module", () => {
             await fs.promises.rm(tempRoot, { recursive: true, force: true });
         }
     });
+
+    it("should pick up JDKs provisioned by Gradle 8.9+", async () => {
+        const isWindows = process.platform.indexOf("win") === 0;
+        const isMac = process.platform.indexOf("darwin") === 0;
+        const javaBinName = isWindows ? "java.exe" : "java";
+        const gradleUserHome = await fs.promises.mkdtemp(path.join(os.tmpdir(), "jdk-utils-test-"));
+        const installDir = path.join(gradleUserHome, "jdks", "amazon_com_inc_-21-amd64-linux.2");
+        const fakeHome = isMac ? path.join(installDir, "Contents", "Home") : installDir;
+        await fs.promises.mkdir(path.join(fakeHome, "bin"), { recursive: true });
+        await fs.promises.writeFile(path.join(fakeHome, "bin", javaBinName), "");
+        try {
+            // GRADLE_USER_HOME is read at module load, so query from a fresh process.
+            const script = `require(${JSON.stringify(path.join(__dirname, "../dist/index"))})
+                .findRuntimes({ withTags: true })
+                .then(jdks => console.log(JSON.stringify(jdks.filter(j => j.isFromGradle).map(j => j.homedir))));`;
+            const { stdout } = await require("util").promisify(require("child_process").execFile)(
+                process.execPath, ["-e", script], { env: { ...process.env, GRADLE_USER_HOME: gradleUserHome } });
+            expect(JSON.parse(stdout)).to.include(fakeHome);
+        } finally {
+            await fs.promises.rm(gradleUserHome, { recursive: true, force: true });
+        }
+    });
 });
