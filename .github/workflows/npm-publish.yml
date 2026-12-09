@@ -1,36 +1,119 @@
-# This workflow will run tests using node and then publish a package to GitHub Packages when a release is created
-# For more information see: https://docs.github.com/en/actions/publishing-packages/publishing-nodejs-packages
+# Publish jdk-utils to npm on GitHub Release (latest) and on pushes to main (nightly).
+#
+# Uses npm trusted publishing (OIDC) via `--provenance`, so no NPM_TOKEN secret
+# is required. Both jobs live in this workflow file so they share the single
+# trusted publisher entry registered on npmjs.com:
+#   - publish-release: on GitHub Release `published` (non-prerelease), publishes to `latest`
+#   - publish-nightly: on push to `main` (or manual dispatch), publishes
+#                      `<version>-nightly.<ts>.<sha>` to `nightly`
+#
+# Users install:
+#   stable:  npm i jdk-utils
+#   nightly: npm i jdk-utils@nightly
 
-name: Node.js Package
+name: publish-npm
 
 on:
   release:
     types: [published]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  # Serialize publishes per channel so a fast follow-up push cannot race ahead
+  # of an in-flight publish. Release publishes use a group keyed on the release
+  # tag so they do not block or get blocked by nightly publishes.
+  group: npm-publish-${{ github.event_name == 'release' && github.event.release.tag_name || 'nightly' }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20.x'
-      - run: npm ci
-      - run: npm test
-
-  publish-npm:
-    needs: build
+  publish-release:
+    if: github.event_name == 'release' && !github.event.release.prerelease
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: '20.x'
-          registry-url: 'https://registry.npmjs.org'
-      # Ensure npm >= 11.5.1 for OIDC trusted publishing support
-      - run: npm install -g npm@latest
+          # Node 24 ships npm 11.x which supports OIDC trusted publishing.
+          # See https://github.com/npm/cli/issues/8730.
+          node-version: 24
+          registry-url: https://registry.npmjs.org/
+      - name: Verify package.json version matches release tag
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          pkg_version="$(node -p "require('./package.json').version")"
+          tag_version="${RELEASE_TAG#v}"
+          if [ "$pkg_version" != "$tag_version" ]; then
+            echo "::error::Release tag '$RELEASE_TAG' does not match package.json version '$pkg_version'."
+            echo "Bump package.json to $tag_version (or retag) and re-run."
+            exit 1
+          fi
       - run: npm ci
+      - run: npm test
       - run: npm publish --provenance --access public
+
+  publish-nightly:
+    # Runs on every push to main and on manual dispatch. Publishes a
+    # prerelease versioned as `<base>-nightly.<UTC timestamp>.<short sha>`
+    # to the `nightly` dist-tag. Never touches `latest` and never commits back.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org/
+      - name: Compute prerelease version
+        id: version
+        run: |
+          base="$(node -p "require('./package.json').version")"
+          # Strip any existing prerelease suffix from base so we never publish
+          # `0.7.0-nightly.x-nightly.y` if package.json is mid-bump.
+          base="${base%%-*}"
+          # If the base version is already published as `latest`, bump the
+          # patch number so the nightly version sorts above `latest`. Without
+          # this, `0.7.0-nightly.x` < `0.7.0` per semver. If the next release
+          # is already staged in package.json (e.g. 0.8.0), respect it.
+          latest="$(npm view jdk-utils version 2>/dev/null || echo '')"
+          if [ -n "$latest" ] && [ "$base" = "$latest" ]; then
+            IFS='.' read -r major minor patch <<< "$base"
+            base="${major}.${minor}.$((patch + 1))"
+            echo "Base version ${latest} already published; bumped to ${base}"
+          fi
+          stamp="$(date -u +%Y%m%d%H%M)"
+          sha="$(git rev-parse --short=7 HEAD)"
+          version="${base}-nightly.${stamp}.${sha}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Computed prerelease version: ${version}"
+      - name: Check if version already published
+        id: check
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if npm view "jdk-utils@${VERSION}" version >/dev/null 2>&1; then
+            echo "already=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::jdk-utils@${VERSION} already published, skipping."
+          else
+            echo "already=false" >> "$GITHUB_OUTPUT"
+          fi
+      - run: npm ci
+        if: steps.check.outputs.already != 'true'
+      - run: npm test
+        if: steps.check.outputs.already != 'true'
+      - name: Set prerelease version in package.json (no commit)
+        if: steps.check.outputs.already != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: npm version "${VERSION}" --no-git-tag-version --allow-same-version
+      - name: Publish to npm under `nightly` dist-tag
+        if: steps.check.outputs.already != 'true'
+        run: npm publish --tag nightly --provenance --access public
